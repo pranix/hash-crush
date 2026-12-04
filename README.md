@@ -34,7 +34,7 @@ Add it to your `capsule.toml`:
 ```toml
 [[dependencies]]
 name = "hash"
-git  = "https://github.com/nixpt/hash-crush"
+git  = "https://github.com/pranix/hash-crush"
 tag  = "v0.1.0"
 ```
 
