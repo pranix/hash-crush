@@ -1,0 +1,11 @@
+[capsule]
+name        = "hash"
+version     = "0.1.0"
+description = "Pure-Crush SHA-256 and HMAC-SHA256 (zero capabilities): FIPS 180-4 digests and RFC 4231 HMAC, arithmetic-only bit ops, no host capabilities."
+entry       = "src/hash.crush"
+language    = "crush"
+category    = "library"
+
+[capabilities]
+required = []
+optional = []

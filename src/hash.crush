@@ -1,0 +1,347 @@
+// ============================================================================
+// hash.crush — Pure-Crush SHA-256 and HMAC-SHA256 (Zero Capabilities)
+// ============================================================================
+// API:
+//   - sha256_bytes(data)          -> 32-byte digest array (data: array of 0..255)
+//   - sha256_hex(text)            -> lowercase hex string (text UTF-8 encoded)
+//   - sha256_hex_bytes(data)      -> lowercase hex string of a byte array
+//   - hmac_sha256_bytes(key, msg) -> 32-byte digest array (key/msg: byte arrays)
+//   - hmac_sha256_hex(key, msg)   -> lowercase hex string (key/msg: strings)
+//
+// Implementation note: native Crush has no bitwise operators
+// all fail at parse, CRUSH-378), so every 32-bit operation is arithmetic on
+// i64 words kept unsigned in 0..4294967295. Division by two is the right shift,
+// remainder by two is the low bit. AND/XOR go through a 256-entry nibble
+// table (AND is per-nibble independent): a bit-loop AND costs about 1000 VM
+// steps per call and SHA-256 needs about 800 per 64-byte block, so the table
+// keeps one block near about 150k steps. This is slower than native bit ops but
+// exact, and it keeps the library dependency-free and capability-free.
+// Follows FIPS 180-4 exactly.
+// ============================================================================
+
+// --- Tables (behind fns: libraries have no top-level let) --------------------
+
+fn pow2_table() {
+    let p = [1]
+    let i = 0
+    while i < 32 {
+        p.push(p[i] * 2)
+        i = i + 1
+    }
+    return p
+}
+
+fn k_table() {
+    return [1116352408, 1899447441, 3049323471, 3921009573, 961987163, 1508970993, 2453635748, 2870763221, 3624381080, 310598401, 607225278, 1426881987, 1925078388, 2162078206, 2614888103, 3248222580, 3835390401, 4022224774, 264347078, 604807628, 770255983, 1249150122, 1555081692, 1996064986, 2554220882, 2821834349, 2952996808, 3210313671, 3336571891, 3584528711, 113926993, 338241895, 666307205, 773529912, 1294757372, 1396182291, 1695183700, 1986661051, 2177026350, 2456956037, 2730485921, 2820302411, 3259730800, 3345764771, 3516065817, 3600352804, 4094571909, 275423344, 430227734, 506948616, 659060556, 883997877, 958139571, 1322822218, 1537002063, 1747873779, 1955562222, 2024104815, 2227730452, 2361852424, 2428436474, 2756734187, 3204031479, 3329325298]
+}
+
+fn h0_table() {
+    return [1779033703, 3144134277, 1013904242, 2773480762, 1359893119, 2600822924, 528734635, 1541459225]
+}
+
+// --- 32-bit arithmetic -------------------------------------------------------
+// All words are kept unsigned in 0..4294967295. M32 = 4294967296.
+
+fn add32(a, b) {
+    return (a + b) % 4294967296
+}
+
+// Speed note: a bit-by-bit AND costs about 1000 VM steps per call and SHA-256
+// needs about 900 ANDs per 64-byte block, so the hot path uses a nibble table:
+// AND is per-nibble independent, so a 256-entry table (i AND j for nibbles
+// i, j in 0..15) turns each AND into 8 table lookups. The table is built
+// once per hash call from the plain bit loop below.
+
+fn bit_and(a, b) {
+    let r = 0
+    let p = 1
+    let x = a
+    let y = b
+    while x > 0 || y > 0 {
+        if x % 2 == 1 && y % 2 == 1 { r = r + p }
+        x = x / 2
+        y = y / 2
+        p = p * 2
+    }
+    return r
+}
+
+fn nib_table() {
+    let t = []
+    let i = 0
+    while i < 16 {
+        let j = 0
+        while j < 16 {
+            t.push(bit_and(i, j))
+            j = j + 1
+        }
+        i = i + 1
+    }
+    return t
+}
+
+fn and32(a, b, nib) {
+    let r = 0
+    let m = 1
+    let x = a
+    let y = b
+    let i = 0
+    while i < 8 {
+        r = r + nib[(x % 16) * 16 + y % 16] * m
+        x = x / 16
+        y = y / 16
+        m = m * 16
+        i = i + 1
+    }
+    return r
+}
+
+// a + b = (a OR b) + (a AND b), so a OR b = a + b - (a AND b).
+fn or32(a, b, nib) {
+    return a + b - and32(a, b, nib)
+}
+
+// a + b = (a XOR b) + 2 * (a AND b), so a XOR b = a + b - 2 * (a AND b).
+fn xor32(a, b, nib) {
+    return a + b - 2 * and32(a, b, nib)
+}
+
+fn not32(x) {
+    return 4294967295 - x
+}
+
+fn shr32(x, r, p2) {
+    if r == 0 { return x }
+    return x / p2[r]
+}
+
+fn shl32(x, r, p2) {
+    if r == 0 { return x }
+    if r >= 32 { return 0 }
+    return (x % p2[32 - r]) * p2[r]
+}
+
+// The two halves have disjoint set bits, so ADD equals OR here.
+fn rotr32(x, r, p2) {
+    return shr32(x, r, p2) + shl32(x, 32 - r, p2)
+}
+
+// --- FIPS 180-4 functions ----------------------------------------------------
+
+fn ch32(e, f, g, nib) {
+    return xor32(and32(e, f, nib), and32(not32(e), g, nib), nib)
+}
+
+// Maj(a,b,c) = (a AND b) OR (c AND (a XOR b)); the two terms have disjoint set bits,
+// so the OR is a plain add. Costs 3 ANDs instead of the naive 5.
+fn maj32(a, b, c, nib) {
+    return and32(a, b, nib) + and32(c, xor32(a, b, nib), nib)
+}
+
+fn sum0(x, p2, nib) {
+    return xor32(xor32(rotr32(x, 2, p2), rotr32(x, 13, p2), nib), rotr32(x, 22, p2), nib)
+}
+
+fn sum1(x, p2, nib) {
+    return xor32(xor32(rotr32(x, 6, p2), rotr32(x, 11, p2), nib), rotr32(x, 25, p2), nib)
+}
+
+fn sig0(x, p2, nib) {
+    return xor32(xor32(rotr32(x, 7, p2), rotr32(x, 18, p2), nib), shr32(x, 3, p2), nib)
+}
+
+fn sig1(x, p2, nib) {
+    return xor32(xor32(rotr32(x, 17, p2), rotr32(x, 19, p2), nib), shr32(x, 10, p2), nib)
+}
+
+// --- Byte helpers ------------------------------------------------------------
+
+fn concat_bytes(a, b) {
+    let out = []
+    let i = 0
+    while i < len(a) {
+        out.push(a[i])
+        i = i + 1
+    }
+    i = 0
+    while i < len(b) {
+        out.push(b[i])
+        i = i + 1
+    }
+    return out
+}
+
+fn utf8_bytes(text) {
+    let out = []
+    let i = 0
+    while true {
+        let ch = str.char_at(text, i)
+        if ch == "" { break }
+        let cp = conv.ord(ch)
+        if cp < 128 {
+            out.push(cp)
+        } else {
+            if cp < 2048 {
+                out.push(192 + cp / 64)
+                out.push(128 + cp % 64)
+            } else {
+                if cp < 65536 {
+                    out.push(224 + cp / 4096)
+                    out.push(128 + (cp / 64) % 64)
+                    out.push(128 + cp % 64)
+                } else {
+                    out.push(240 + cp / 262144)
+                    out.push(128 + (cp / 4096) % 64)
+                    out.push(128 + (cp / 64) % 64)
+                    out.push(128 + cp % 64)
+                }
+            }
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn hex_of(digest) {
+    let hexd = "0123456789abcdef"
+    let out = ""
+    let i = 0
+    while i < len(digest) {
+        let b = digest[i]
+        out = out + str.char_at(hexd, b / 16) + str.char_at(hexd, b % 16)
+        i = i + 1
+    }
+    return out
+}
+
+// --- Compression -------------------------------------------------------------
+
+fn compress(h, chunk, k, p2, nib) {
+    let w = []
+    let i = 0
+    while i < 16 {
+        let o = i * 4
+        w.push(chunk[o] * 16777216 + chunk[o + 1] * 65536 + chunk[o + 2] * 256 + chunk[o + 3])
+        i = i + 1
+    }
+    while i < 64 {
+        w.push(add32(add32(add32(sig1(w[i - 2], p2, nib), w[i - 7]), sig0(w[i - 15], p2, nib)), w[i - 16]))
+        i = i + 1
+    }
+    let a = h[0]
+    let b = h[1]
+    let c = h[2]
+    let d = h[3]
+    let e = h[4]
+    let f = h[5]
+    let g = h[6]
+    let hh = h[7]
+    i = 0
+    while i < 64 {
+        let t1 = add32(add32(add32(add32(hh, sum1(e, p2, nib)), ch32(e, f, g, nib)), k[i]), w[i])
+        let t2 = add32(sum0(a, p2, nib), maj32(a, b, c, nib))
+        hh = g
+        g = f
+        f = e
+        e = add32(d, t1)
+        d = c
+        c = b
+        b = a
+        a = add32(t1, t2)
+        i = i + 1
+    }
+    let out = []
+    out.push(add32(h[0], a))
+    out.push(add32(h[1], b))
+    out.push(add32(h[2], c))
+    out.push(add32(h[3], d))
+    out.push(add32(h[4], e))
+    out.push(add32(h[5], f))
+    out.push(add32(h[6], g))
+    out.push(add32(h[7], hh))
+    return out
+}
+
+// --- Public API --------------------------------------------------------------
+
+pub fn sha256_bytes(data) {
+    let p2 = pow2_table()
+    let k = k_table()
+    let nib = nib_table()
+    let msg = []
+    let i = 0
+    while i < len(data) {
+        msg.push(data[i])
+        i = i + 1
+    }
+    let bitlen = len(data) * 8
+    msg.push(128)
+    while len(msg) % 64 != 56 {
+        msg.push(0)
+    }
+    let high = bitlen / 4294967296
+    let low = bitlen % 4294967296
+    msg.push(high / 16777216 % 256)
+    msg.push(high / 65536 % 256)
+    msg.push(high / 256 % 256)
+    msg.push(high % 256)
+    msg.push(low / 16777216 % 256)
+    msg.push(low / 65536 % 256)
+    msg.push(low / 256 % 256)
+    msg.push(low % 256)
+    let h = h0_table()
+    let off = 0
+    while off < len(msg) {
+        let chunk = []
+        let j = 0
+        while j < 64 {
+            chunk.push(msg[off + j])
+            j = j + 1
+        }
+        h = compress(h, chunk, k, p2, nib)
+        off = off + 64
+    }
+    let out = []
+    i = 0
+    while i < 8 {
+        let x = h[i]
+        out.push(x / 16777216 % 256)
+        out.push(x / 65536 % 256)
+        out.push(x / 256 % 256)
+        out.push(x % 256)
+        i = i + 1
+    }
+    return out
+}
+
+pub fn sha256_hex(text) {
+    return hex_of(sha256_bytes(utf8_bytes(text)))
+}
+
+pub fn sha256_hex_bytes(data) {
+    return hex_of(sha256_bytes(data))
+}
+
+pub fn hmac_sha256_bytes(key, message) {
+    let nib = nib_table()
+    let k = key
+    if len(k) > 64 {
+        k = sha256_bytes(k)
+    }
+    let ipad = []
+    let opad = []
+    let i = 0
+    while i < 64 {
+        let kb = 0
+        if i < len(k) { kb = k[i] }
+        ipad.push(xor32(kb, 54, nib))
+        opad.push(xor32(kb, 92, nib))
+        i = i + 1
+    }
+    let inner = sha256_bytes(concat_bytes(ipad, message))
+    return sha256_bytes(concat_bytes(opad, inner))
+}
+
+pub fn hmac_sha256_hex(key, message) {
+    return hex_of(hmac_sha256_bytes(utf8_bytes(key), utf8_bytes(message)))
+}
