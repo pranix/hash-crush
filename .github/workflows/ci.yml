@@ -1,0 +1,26 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: nixpt/setup-crush@v1
+        with:
+          version: "0.13.0"
+          sha256: "8c51e7dcd8415146e48bf6a705e75b6f62e0c65093db9adc6b8d3cc56cf8f745"
+
+      - name: Clone crush-test v0.1.1 (test dependency)
+        run: git clone --depth 1 --branch v0.1.1 https://github.com/nixpt/crush-test.git ../crush-test
+
+      - name: Run checks
+        run: ./run-tests.sh
